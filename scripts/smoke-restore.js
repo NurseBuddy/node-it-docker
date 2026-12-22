@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const mysql = require('mysql');
 const Docker = require('dockerode');
 const { NodeItDocker } = require('../node-it-docker');
+const { createTableRestorer } = require('../table-restorer');
 
 const itContainerName = `node-it-restore-smoke-${process.pid}`;
 const docker = new Docker({ socketPath: '/var/run/docker.sock' });
@@ -33,7 +34,7 @@ const describeDatabase = params => withConnection(params, async query => {
   const checksums = await query(`CHECKSUM TABLE ${tables.map(({ name }) => `\`${name}\``)}`);
   const triggers = await query(`SELECT trigger_name, event_object_table, event_manipulation, action_timing,
     action_order, action_statement, definer, sql_mode,
-    character_set_client, collation_connection FROM information_schema.triggers
+    character_set_client, collation_connection, database_collation FROM information_schema.triggers
     WHERE trigger_schema = DATABASE() ORDER BY 1`);
   const statistics = await query(`SELECT table_name AS name, table_rows AS estimatedRows
     FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('TimeType', 'User') ORDER BY 1`);
@@ -41,6 +42,28 @@ const describeDatabase = params => withConnection(params, async query => {
 });
 
 const startedAt = async () => (await docker.getContainer(itContainerName).inspect()).State.StartedAt;
+
+async function rootParams(params) {
+  const { Config } = await docker.getContainer(itContainerName).inspect();
+  const password = Config.Env.find(entry => entry.startsWith('MYSQL_ROOT_PASSWORD=')).split('=')[1];
+  return { ...params, user: 'root', password };
+}
+
+// Runs last: the new restorer replaces the baseline copy of the first one.
+async function assertRefusesDifferentTrigger(params, { setup = [], afterBaseline = [] }) {
+  const root = await rootParams(params);
+  const run = statements => withConnection(root, async query => {
+    for (const sql of statements) await query(sql);
+  });
+  await run(setup);
+  const restorer = await createTableRestorer({ mysqlClient: mysql, params: root, dbUsername: params.user, logger: console });
+  try {
+    await run([...afterBaseline, "UPDATE User SET firstnames = 'Changed' ORDER BY id LIMIT 1"]);
+    await assert.rejects(() => restorer.restore(), /recreated triggers differ/);
+  } finally {
+    restorer.close();
+  }
+}
 
 const CHANGES = {
   'no writes': [],
@@ -94,6 +117,16 @@ const CHANGES = {
     const restarted = await nodeItDocker.restoreChangedTables();
     assert.notEqual(await startedAt(), firstStart, 'a created table should cause a restart');
     assert.deepEqual(await describeDatabase(restarted), baseline, 'restart');
+
+    await assertRefusesDifferentTrigger(restarted, {
+      afterBaseline: ['ALTER DATABASE COLLATE utf8mb4_bin'],
+    });
+    await assertRefusesDifferentTrigger(await nodeItDocker.restart(), {
+      setup: [
+        'SET SESSION character_set_client = latin1',
+        "CREATE TRIGGER smoke_latin1 BEFORE UPDATE ON User FOR EACH ROW SET @smoke = 'é'",
+      ],
+    });
     console.log('restore smoke passed');
   } finally {
     await nodeItDocker.stop();

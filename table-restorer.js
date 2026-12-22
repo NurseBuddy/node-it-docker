@@ -1,5 +1,7 @@
 'use strict';
 
+const { isDeepStrictEqual } = require('node:util');
+
 const BASELINE_SCHEMA = 'node_it_docker_baseline';
 const DISCONNECT_TIMEOUT_MS = 5000;
 
@@ -46,18 +48,22 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
     return new Map(tables.map(({ name, autoIncrement }, i) => [name, { autoIncrement, checksum: checksums[i].Checksum }]));
   }
 
-  async function loadTriggers() {
-    const triggers = await query(
-      `SELECT trigger_name AS name, event_object_table AS tableName, sql_mode AS sqlMode,
-         character_set_client AS charset, collation_connection AS collation
-       FROM information_schema.triggers WHERE trigger_schema = ? ORDER BY action_order`,
-      [dbName],
-    );
-    for (const trigger of triggers) {
-      const [definition] = await query(`SHOW CREATE TRIGGER ${id(dbName)}.${id(trigger.name)}`);
-      trigger.createSql = definition['SQL Original Statement'];
+  const readTriggers = () => query(
+    `SELECT trigger_name AS name, event_object_table AS tableName, event_manipulation AS event,
+       action_timing AS timing, action_order AS position, action_statement AS body, definer,
+       sql_mode AS sqlMode, character_set_client AS charset, collation_connection AS collation,
+       database_collation AS databaseCollation
+     FROM information_schema.triggers WHERE trigger_schema = ? ORDER BY action_order, trigger_name`,
+    [dbName],
+  );
+
+  async function readTriggerSql(triggers) {
+    const createSql = new Map();
+    for (const { name } of triggers) {
+      const [definition] = await query(`SHOW CREATE TRIGGER ${id(dbName)}.${id(name)}`);
+      createSql.set(name, definition['SQL Original Statement']);
     }
-    return triggers;
+    return createSql;
   }
 
   // MySQL stores these three with a trigger, and they affect how it runs.
@@ -95,7 +101,8 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
       }
     }
 
-    return { tables, triggers: await loadTriggers(), ownContext };
+    const triggers = await readTriggers();
+    return { tables, triggers, triggerSql: await readTriggerSql(triggers), ownContext };
   }
 
   // A connection a test left open could hold locks or keep writing, and a
@@ -145,7 +152,7 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
 
   return {
     async restore() {
-      const { tables, triggers, ownContext } = baseline;
+      const { tables, triggers, triggerSql, ownContext } = baseline;
       await disconnectTestClients();
       const changed = await findChangedTables(tables);
 
@@ -158,9 +165,16 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
       if (changed.length > 0) await query(`ANALYZE TABLE ${changed.map(id)}`);
       for (const trigger of disabledTriggers) {
         await setTriggerContext(trigger);
-        await query(trigger.createSql);
+        await query(triggerSql.get(trigger.name));
       }
-      if (disabledTriggers.length > 0) await setTriggerContext(ownContext);
+      if (disabledTriggers.length > 0) {
+        await setTriggerContext(ownContext);
+        // The driver always sends UTF-8, and a trigger takes the database's
+        // current collation, so a recreated trigger can differ from the original.
+        if (!isDeepStrictEqual(await readTriggers(), triggers)) {
+          throw new Error('The recreated triggers differ from the baseline.');
+        }
+      }
       return changed;
     },
     close() {
