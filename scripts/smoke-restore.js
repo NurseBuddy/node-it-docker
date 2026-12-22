@@ -32,7 +32,8 @@ const describeDatabase = params => withConnection(params, async query => {
     FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY 1`);
   const checksums = await query(`CHECKSUM TABLE ${tables.map(({ name }) => `\`${name}\``)}`);
   const triggers = await query(`SELECT trigger_name, event_object_table, event_manipulation, action_timing,
-    action_order, action_statement, definer, sql_mode FROM information_schema.triggers
+    action_order, action_statement, definer, sql_mode,
+    character_set_client, collation_connection FROM information_schema.triggers
     WHERE trigger_schema = DATABASE() ORDER BY 1`);
   const statistics = await query(`SELECT table_name AS name, table_rows AS estimatedRows
     FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('TimeType', 'User') ORDER BY 1`);

@@ -21,6 +21,10 @@ function connect(mysqlClient, params, logger) {
  * cascading foreign keys and multi-table deletes (`DELETE t.* FROM t`).
  */
 async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) {
+  if (params.database === BASELINE_SCHEMA) {
+    throw new Error(`The database cannot be named ${BASELINE_SCHEMA}.`);
+  }
+
   const connection = await connect(mysqlClient, params, logger);
   const dbName = params.database;
   const query = (sql, values) => new Promise((resolve, reject) => {
@@ -28,7 +32,7 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
   });
 
   const listTables = () => query(
-    `SELECT table_name AS name, COALESCE(auto_increment, 1) AS autoIncrement FROM information_schema.tables
+    `SELECT table_name AS name, CAST(COALESCE(auto_increment, 1) AS CHAR) AS autoIncrement FROM information_schema.tables
      WHERE table_schema = ? AND table_type = 'BASE TABLE' ORDER BY table_name`,
     [dbName],
   );
@@ -44,7 +48,8 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
 
   async function loadTriggers() {
     const triggers = await query(
-      `SELECT trigger_name AS name, event_object_table AS tableName, sql_mode AS sqlMode
+      `SELECT trigger_name AS name, event_object_table AS tableName, sql_mode AS sqlMode,
+         character_set_client AS charset, collation_connection AS collation
        FROM information_schema.triggers WHERE trigger_schema = ? ORDER BY action_order`,
       [dbName],
     );
@@ -55,9 +60,18 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
     return triggers;
   }
 
+  // MySQL stores these three with a trigger, and they affect how it runs.
+  const setTriggerContext = ({ sqlMode, charset, collation }) => query(
+    'SET SESSION sql_mode = ?, character_set_client = ?, collation_connection = ?',
+    [sqlMode, charset, collation],
+  );
+
   async function takeBaseline() {
     await query(`SET SESSION information_schema_stats_expiry = 0, foreign_key_checks = 0,
       unique_checks = 0, sql_log_bin = 0, sql_mode = 'NO_AUTO_VALUE_ON_ZERO'`);
+    const [ownContext] = await query(
+      'SELECT @@sql_mode AS sqlMode, @@character_set_client AS charset, @@collation_connection AS collation',
+    );
 
     const tables = await readTableStates();
     tables.forEach(table => { table.columns = []; });
@@ -81,7 +95,7 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
       }
     }
 
-    return { tables, triggers: await loadTriggers() };
+    return { tables, triggers: await loadTriggers(), ownContext };
   }
 
   // A connection a test left open could hold locks or keep writing, and a
@@ -116,8 +130,8 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
     if (hasRows) {
       await query(`INSERT INTO ${id(name)} (${columns}) SELECT ${columns} FROM ${BASELINE_SCHEMA}.${id(name)}`);
     }
-    if (autoIncrement > 1) {
-      await query(`ALTER TABLE ${id(name)} AUTO_INCREMENT = ${Number(autoIncrement)}`);
+    if (autoIncrement !== '1') {
+      await query(`ALTER TABLE ${id(name)} AUTO_INCREMENT = ${autoIncrement}`);
     }
   }
 
@@ -131,7 +145,7 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
 
   return {
     async restore() {
-      const { tables, triggers } = baseline;
+      const { tables, triggers, ownContext } = baseline;
       await disconnectTestClients();
       const changed = await findChangedTables(tables);
 
@@ -142,11 +156,11 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
       // Without fresh statistics MySQL takes the tables for empty, and queries
       // without ORDER BY can return rows in a different order than at start.
       if (changed.length > 0) await query(`ANALYZE TABLE ${changed.map(id)}`);
-      for (const { sqlMode, createSql } of disabledTriggers) {
-        await query('SET SESSION sql_mode = ?', [sqlMode]);
-        await query(createSql);
+      for (const trigger of disabledTriggers) {
+        await setTriggerContext(trigger);
+        await query(trigger.createSql);
       }
-      await query("SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'");
+      if (disabledTriggers.length > 0) await setTriggerContext(ownContext);
       return changed;
     },
     close() {
