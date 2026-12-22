@@ -4,6 +4,7 @@ const { Writable } = require('stream');
 const Docker = require('dockerode');
 const pino = require('pino');
 const mysql = require('mysql');
+const { createTableRestorer } = require('./table-restorer');
 
 const log = pino({
   timestamp: pino.stdTimeFunctions.isoTime,
@@ -265,6 +266,8 @@ function createNodeItDocker(dockerClient = docker, mysqlClient = mysql, logger =
     let currentContainerId = process.env.IT_CONTAINER || options.currentContainerId || null;
     let itImageName = process.env.IT_IMAGE_NAME || process.env.IT_MYSQL_IMAGE || options.itImageName || DEFAULT_IT_IMAGE_NAME;
     let resolvedExternalPort = configuredExternalPort;
+    const restoreChangedTablesEnabled = options.restoreChangedTables === true;
+    let tableRestorer = null;
 
     function getDbConnectionParameters() {
       return {
@@ -276,7 +279,40 @@ function createNodeItDocker(dockerClient = docker, mysqlClient = mysql, logger =
       };
     }
 
+    function closeTableRestorer() {
+      if (tableRestorer) {
+        tableRestorer.close();
+        tableRestorer = null;
+      }
+    }
+
+    // Must run before the first test writes to the database.
+    async function openTableRestorer() {
+      closeTableRestorer();
+      if (!restoreChangedTablesEnabled) {
+        return;
+      }
+
+      try {
+        const { Config } = await dockerClient.getContainer(itContainerName).inspect();
+        const rootPassword = Config.Env.find(entry => entry.startsWith('MYSQL_ROOT_PASSWORD='));
+        tableRestorer = await createTableRestorer({
+          mysqlClient,
+          params: {
+            ...getDbConnectionParameters(),
+            user: 'root',
+            password: rootPassword.slice('MYSQL_ROOT_PASSWORD='.length),
+          },
+          dbUsername,
+          logger,
+        });
+      } catch (err) {
+        logger.warn('Could not copy the baseline tables, restoreChangedTables() will restart the container.', err);
+      }
+    }
+
     async function stop() {
+      closeTableRestorer();
       const container = dockerClient.getContainer(itContainerName);
 
       try {
@@ -358,6 +394,7 @@ function createNodeItDocker(dockerClient = docker, mysqlClient = mysql, logger =
         resolvedExternalPort = await resolveExternalPort(container, configuredExternalPort, currentContainerId);
 
         if (await verifyDatabaseConnection(verifyDbConnection, mysqlClient, resolvedExternalPort, currentContainerId, itContainerName, dbUsername, dbPassword, dbName, stop, logger, sleepFn)) {
+          await openTableRestorer();
           return getDbConnectionParameters();
         }
         return null;
@@ -369,11 +406,13 @@ function createNodeItDocker(dockerClient = docker, mysqlClient = mysql, logger =
     }
 
     async function restart() {
+      closeTableRestorer();
       try {
         const container = dockerClient.getContainer(itContainerName);
         await container.restart();
         resolvedExternalPort = await resolveExternalPort(container, configuredExternalPort, currentContainerId);
         if (await verifyDatabaseConnection(verifyDbConnection, mysqlClient, resolvedExternalPort, currentContainerId, itContainerName, dbUsername, dbPassword, dbName, stop, logger, sleepFn)) {
+          await openTableRestorer();
           return getDbConnectionParameters();
         }
         logger.warn('Restart verification failed, starting new container.');
@@ -410,11 +449,27 @@ function createNodeItDocker(dockerClient = docker, mysqlClient = mysql, logger =
       }
     }
 
+    async function restoreChangedTables() {
+      if (!tableRestorer) {
+        return restart();
+      }
+
+      try {
+        const restored = await tableRestorer.restore();
+        logger.debug(`Restored tables: ${restored.join(', ') || 'none'}`);
+        return getDbConnectionParameters();
+      } catch (err) {
+        logger.warn('Restoring changed tables failed, falling back to container restart.', err);
+        return restart();
+      }
+    }
+
     return {
       stop,
       start,
       restart,
       resetDatabase,
+      restoreChangedTables,
       getDbConnectionParameters: async () => getDbConnectionParameters(),
     };
   };

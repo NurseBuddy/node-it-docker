@@ -604,3 +604,38 @@ test('cleans up network when container creation fails', async () => {
 
   assert.ok(docker.calls.some(([name]) => name === 'network.remove'));
 });
+
+test('restoreChangedTables restarts the container when the option is off', async () => {
+  const docker = createDockerStub();
+  const helper = createNodeItDocker(docker, createMysqlStub(), createLogger())({ dynamicPort: true });
+  await helper.start();
+
+  const params = await helper.restoreChangedTables();
+
+  assert.equal(params.database, 'nursebuddy');
+  assert.equal(docker.calls.filter(([name]) => name === 'container.restart').length, 1);
+});
+
+test('restoreChangedTables restarts the container when the baseline could not be copied', async () => {
+  const docker = createDockerStub();
+  const helper = createNodeItDocker(docker, createMysqlStub(), createLogger())({
+    dynamicPort: true,
+    restoreChangedTables: true,
+  });
+  const started = await helper.start();
+  assert.equal(started.database, 'nursebuddy');
+
+  const params = await helper.restoreChangedTables();
+
+  assert.equal(params.database, 'nursebuddy');
+  assert.equal(docker.calls.filter(([name]) => name === 'container.restart').length, 1);
+});
+
+test('start opens only the verification connection when restoreChangedTables is off', async () => {
+  const mysql = createMysqlStub();
+  const helper = createNodeItDocker(createDockerStub(), mysql, createLogger())({ dynamicPort: true });
+
+  await helper.start();
+
+  assert.deepEqual(mysql.connections.map(({ user }) => user), ['ituser']);
+});

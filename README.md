@@ -9,7 +9,7 @@ dynamic mode for parallel and CI-safe test runs.
 ## Install
 
 ```bash
-npm install https://github.com/NurseBuddy/node-it-docker/archive/v1.2.0.tar.gz
+npm install https://github.com/NurseBuddy/node-it-docker/archive/v1.3.0.tar.gz
 ```
 
 ## Usage
@@ -46,6 +46,7 @@ await nodeItDocker.stop();
 | `dataDir` | `/var/lib/mysql` | MySQL data tmpfs mount path. |
 | `currentContainerId` | `null` | Connects the current container to the DB network; also reads `IT_CONTAINER`. |
 | `verifyDbConnection` | `true` | Verifies the `integration_test_flag` table before returning DB params. |
+| `restoreChangedTables` | `false` | Copies the baseline rows at start so that `restoreChangedTables()` can put back only the tables a test wrote to. |
 | `dbUsername` | `ituser` | MySQL username. |
 | `dbPassword` | `ituser` | MySQL password. |
 | `dbName` | `nursebuddy` | MySQL database name. |
@@ -68,7 +69,7 @@ image name without changing existing service code that still uses
 
 ## Compatibility Notes
 
-Version `1.2.0` keeps the legacy no-option defaults:
+Version `1.3.0` keeps the legacy no-option defaults:
 
 - container name: `node-it-container-qwerty12345`
 - network name: `node-it-test-net`
@@ -83,6 +84,27 @@ default after all consumers have moved away from the legacy fixed port.
 database baseline between groups of tests. It calls the reset script baked into
 newer IT DB images and falls back to the legacy container `restart()` path when
 running against an older image.
+
+### Restoring only the changed tables
+
+Suites that reset the database before each test should use
+`restoreChangedTables()`. It takes tens of milliseconds, a container restart
+takes over a second:
+
+```js
+const nodeItDocker = NodeItDocker({ dynamicPort: true, restoreChangedTables: true });
+await nodeItDocker.start();
+
+// Between tests, with the service's own connection pool closed:
+await nodeItDocker.restoreChangedTables();
+```
+
+- Rows, auto-increment values and triggers match the state right after `start()`.
+- Connections that tests left open are closed, as in a restart.
+- The container is restarted instead when the option is off, a table has been
+  created or dropped, or the restore fails.
+- It does not undo `ALTER TABLE`. Tests that change the schema should use
+  `restart()`.
 
 ## Testing
 
@@ -102,6 +124,7 @@ npm run smoke:docker
 
 The smoke starts `it-mysql-v2` with `dynamicPort: true`, verifies MySQL
 connectivity, exercises `resetDatabase()` and `restart()`, and then stops the
-container. It requires Docker access and access to the configured
+container. It also changes data in several ways and checks that
+`restoreChangedTables()` leaves every table identical to the baseline. It requires Docker access and access to the configured
 integration-test DB image. Use `IT_IMAGE_NAME` or `IT_MYSQL_IMAGE` to point at a
 locally available image if needed.

@@ -1,0 +1,158 @@
+'use strict';
+
+const BASELINE_SCHEMA = 'node_it_docker_baseline';
+const DISCONNECT_TIMEOUT_MS = 5000;
+
+const id = name => `\`${name.replace(/`/g, '``')}\``;
+
+function connect(mysqlClient, params, logger) {
+  return new Promise((resolve, reject) => {
+    const connection = mysqlClient.createConnection({ ...params, multipleStatements: true });
+    connection.on('error', err => logger.warn('Table restorer connection error:', err));
+    connection.connect(err => (err ? reject(err) : resolve(connection)));
+  });
+}
+
+/**
+ * Keeps a copy of every table's baseline rows and puts back only the tables
+ * whose checksum or auto-increment value has changed.
+ *
+ * The performance_schema write counters would be cheaper, but they miss
+ * cascading foreign keys and multi-table deletes (`DELETE t.* FROM t`).
+ */
+async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) {
+  const connection = await connect(mysqlClient, params, logger);
+  const dbName = params.database;
+  const query = (sql, values) => new Promise((resolve, reject) => {
+    connection.query(sql, values, (err, rows) => (err ? reject(err) : resolve(rows)));
+  });
+
+  const listTables = () => query(
+    `SELECT table_name AS name, COALESCE(auto_increment, 1) AS autoIncrement FROM information_schema.tables
+     WHERE table_schema = ? AND table_type = 'BASE TABLE' ORDER BY table_name`,
+    [dbName],
+  );
+
+  async function readTableStates() {
+    const names = (await listTables()).map(({ name }) => name);
+    const checksums = await query(`CHECKSUM TABLE ${names.map(id)}`);
+    // MySQL reports the correct auto-increment value only after a table has
+    // been opened, which the checksum does.
+    const tables = await listTables();
+    return new Map(tables.map(({ name, autoIncrement }, i) => [name, { autoIncrement, checksum: checksums[i].Checksum }]));
+  }
+
+  async function loadTriggers() {
+    const triggers = await query(
+      `SELECT trigger_name AS name, event_object_table AS tableName, sql_mode AS sqlMode
+       FROM information_schema.triggers WHERE trigger_schema = ? ORDER BY action_order`,
+      [dbName],
+    );
+    for (const trigger of triggers) {
+      const [definition] = await query(`SHOW CREATE TRIGGER ${id(dbName)}.${id(trigger.name)}`);
+      trigger.createSql = definition['SQL Original Statement'];
+    }
+    return triggers;
+  }
+
+  async function takeBaseline() {
+    await query(`SET SESSION information_schema_stats_expiry = 0, foreign_key_checks = 0,
+      unique_checks = 0, sql_log_bin = 0, sql_mode = 'NO_AUTO_VALUE_ON_ZERO'`);
+
+    const tables = await readTableStates();
+    tables.forEach(table => { table.columns = []; });
+
+    const columns = await query(
+      `SELECT table_name AS tableName, column_name AS name FROM information_schema.columns
+       WHERE table_schema = ? AND generation_expression = '' ORDER BY table_name, ordinal_position`,
+      [dbName],
+    );
+    for (const column of columns) {
+      const table = tables.get(column.tableName);
+      if (table) table.columns.push(id(column.name));
+    }
+
+    await query(`DROP DATABASE IF EXISTS ${BASELINE_SCHEMA}; CREATE DATABASE ${BASELINE_SCHEMA}`);
+    for (const [name, table] of tables) {
+      const [{ hasRows }] = await query(`SELECT EXISTS(SELECT 1 FROM ${id(name)}) AS hasRows`);
+      table.hasRows = Boolean(hasRows);
+      if (table.hasRows) {
+        await query(`CREATE TABLE ${BASELINE_SCHEMA}.${id(name)} AS SELECT ${table.columns} FROM ${id(name)}`);
+      }
+    }
+
+    return { tables, triggers: await loadTriggers() };
+  }
+
+  // A connection a test left open could hold locks or keep writing, and a
+  // container restart would have dropped it too.
+  async function disconnectTestClients() {
+    const deadline = Date.now() + DISCONNECT_TIMEOUT_MS;
+    for (;;) {
+      const clients = await query('SELECT id FROM information_schema.processlist WHERE user = ? AND id <> CONNECTION_ID()', [dbUsername]);
+      if (clients.length === 0) return;
+      if (Date.now() > deadline) throw new Error('Test database connections did not close.');
+      for (const client of clients) {
+        await query('KILL ?', [client.id]).catch(err => {
+          if (err.code !== 'ER_NO_SUCH_THREAD') throw err;
+        });
+      }
+    }
+  }
+
+  async function findChangedTables(tables) {
+    const current = await readTableStates();
+    if (current.size !== tables.size || [...current.keys()].some(name => !tables.has(name))) {
+      throw new Error('Tables were created or dropped since the baseline.');
+    }
+    return [...tables.keys()].filter(name => {
+      const { autoIncrement, checksum } = current.get(name);
+      return autoIncrement !== tables.get(name).autoIncrement || checksum !== tables.get(name).checksum;
+    });
+  }
+
+  async function restoreTable(name, { autoIncrement, columns, hasRows }) {
+    await query(`TRUNCATE TABLE ${id(name)}`);
+    if (hasRows) {
+      await query(`INSERT INTO ${id(name)} (${columns}) SELECT ${columns} FROM ${BASELINE_SCHEMA}.${id(name)}`);
+    }
+    if (autoIncrement > 1) {
+      await query(`ALTER TABLE ${id(name)} AUTO_INCREMENT = ${Number(autoIncrement)}`);
+    }
+  }
+
+  let baseline;
+  try {
+    baseline = await takeBaseline();
+  } catch (err) {
+    connection.destroy();
+    throw err;
+  }
+
+  return {
+    async restore() {
+      const { tables, triggers } = baseline;
+      await disconnectTestClients();
+      const changed = await findChangedTables(tables);
+
+      // Triggers would rewrite the restored rows, e.g. give users new UUIDs.
+      const disabledTriggers = triggers.filter(({ tableName }) => changed.includes(tableName));
+      for (const { name } of disabledTriggers) await query(`DROP TRIGGER ${id(name)}`);
+      for (const name of changed) await restoreTable(name, tables.get(name));
+      // Without fresh statistics MySQL takes the tables for empty, and queries
+      // without ORDER BY can return rows in a different order than at start.
+      if (changed.length > 0) await query(`ANALYZE TABLE ${changed.map(id)}`);
+      for (const { sqlMode, createSql } of disabledTriggers) {
+        await query('SET SESSION sql_mode = ?', [sqlMode]);
+        await query(createSql);
+      }
+      await query("SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'");
+      return changed;
+    },
+    close() {
+      connection.destroy();
+    },
+  };
+}
+
+module.exports = { createTableRestorer };
