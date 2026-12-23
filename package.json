@@ -1,10 +1,10 @@
 {
   "name": "node-it-docker",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Node Docker IT DB launcher",
   "main": "node-it-docker",
   "scripts": {
-    "smoke:docker": "node scripts/smoke-docker.js",
+    "smoke:docker": "node scripts/smoke-docker.js && node scripts/smoke-restore.js",
     "test": "node --test"
   },
   "author": "Nursebuddy",
