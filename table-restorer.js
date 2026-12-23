@@ -4,12 +4,13 @@ const { isDeepStrictEqual } = require('node:util');
 
 const BASELINE_SCHEMA = 'node_it_docker_baseline';
 const DISCONNECT_TIMEOUT_MS = 5000;
+const LOCK_WAIT_TIMEOUT_S = 5;
 
 const id = name => `\`${name.replace(/`/g, '``')}\``;
 
 function connect(mysqlClient, params, logger) {
   return new Promise((resolve, reject) => {
-    const connection = mysqlClient.createConnection({ ...params, multipleStatements: true });
+    const connection = mysqlClient.createConnection({ ...params, charset: 'utf8mb4', multipleStatements: true });
     connection.on('error', err => logger.warn('Table restorer connection error:', err));
     connection.connect(err => (err ? reject(err) : resolve(connection)));
   });
@@ -17,7 +18,7 @@ function connect(mysqlClient, params, logger) {
 
 /**
  * Keeps a copy of every table's baseline rows and puts back only the tables
- * whose checksum or auto-increment value has changed.
+ * whose rows or auto-increment value have changed.
  *
  * The performance_schema write counters would be cheaper, but they miss
  * cascading foreign keys and multi-table deletes (`DELETE t.* FROM t`).
@@ -39,13 +40,40 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
     [dbName],
   );
 
+  const listTextColumns = () => query(
+    `SELECT table_name AS tableName, column_name AS name FROM information_schema.columns
+     WHERE table_schema = ? AND generation_expression = ''
+       AND (data_type IN ('varchar', 'varbinary', 'json') OR data_type LIKE '%text' OR data_type LIKE '%blob')
+     ORDER BY table_name, ordinal_position`,
+    [dbName],
+  );
+
+  // CHECKSUM TABLE joins a row's text values without their lengths, so it gives
+  // ('ab', 'c') and ('a', 'bc') the same checksum.
+  async function readTextDigests(tableNames) {
+    const columns = new Map();
+    for (const { tableName, name } of await listTextColumns()) {
+      columns.set(tableName, [...(columns.get(tableName) || []), `CRC32(${id(name)})`]);
+    }
+    const names = tableNames.filter(name => columns.has(name) && columns.get(name).length > 1);
+    if (names.length === 0) return new Map();
+    const digests = await query(names.map((name, i) => (
+      `SELECT ${i} AS i, CAST(SUM(CRC32(CONCAT_WS(',', ${columns.get(name)}))) AS CHAR) AS digest FROM ${id(name)}`
+    )).join(' UNION ALL '));
+    return new Map(digests.map(({ i, digest }) => [names[i], digest]));
+  }
+
   async function readTableStates() {
     const names = (await listTables()).map(({ name }) => name);
     const checksums = await query(`CHECKSUM TABLE ${names.map(id)}`);
     // MySQL reports the correct auto-increment value only after a table has
     // been opened, which the checksum does.
     const tables = await listTables();
-    return new Map(tables.map(({ name, autoIncrement }, i) => [name, { autoIncrement, checksum: checksums[i].Checksum }]));
+    const digests = await readTextDigests(names.filter((name, i) => checksums[i].Checksum !== 0));
+    return new Map(tables.map(({ name, autoIncrement }, i) => [
+      name,
+      { autoIncrement, checksum: checksums[i].Checksum, digest: digests.get(name) },
+    ]));
   }
 
   const readTriggers = () => query(
@@ -73,7 +101,7 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
   );
 
   async function takeBaseline() {
-    await query(`SET SESSION information_schema_stats_expiry = 0, foreign_key_checks = 0,
+    await query(`SET SESSION lock_wait_timeout = ${LOCK_WAIT_TIMEOUT_S}, information_schema_stats_expiry = 0, foreign_key_checks = 0,
       unique_checks = 0, sql_log_bin = 0, sql_mode = 'NO_AUTO_VALUE_ON_ZERO'`);
     const [ownContext] = await query(
       'SELECT @@sql_mode AS sqlMode, @@character_set_client AS charset, @@collation_connection AS collation',
@@ -127,8 +155,9 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
       throw new Error('Tables were created or dropped since the baseline.');
     }
     return [...tables.keys()].filter(name => {
-      const { autoIncrement, checksum } = current.get(name);
-      return autoIncrement !== tables.get(name).autoIncrement || checksum !== tables.get(name).checksum;
+      const { autoIncrement, checksum, digest } = current.get(name);
+      const original = tables.get(name);
+      return autoIncrement !== original.autoIncrement || checksum !== original.checksum || digest !== original.digest;
     });
   }
 
@@ -167,13 +196,11 @@ async function createTableRestorer({ mysqlClient, params, dbUsername, logger }) 
         await setTriggerContext(trigger);
         await query(triggerSql.get(trigger.name));
       }
-      if (disabledTriggers.length > 0) {
-        await setTriggerContext(ownContext);
-        // The driver always sends UTF-8, and a trigger takes the database's
-        // current collation, so a recreated trigger can differ from the original.
-        if (!isDeepStrictEqual(await readTriggers(), triggers)) {
-          throw new Error('The recreated triggers differ from the baseline.');
-        }
+      if (disabledTriggers.length > 0) await setTriggerContext(ownContext);
+      // A test can create or drop triggers. A recreated one can also differ: the
+      // driver always sends UTF-8, and it takes the database's current collation.
+      if (!isDeepStrictEqual(await readTriggers(), triggers)) {
+        throw new Error('The triggers differ from the baseline.');
       }
       return changed;
     },

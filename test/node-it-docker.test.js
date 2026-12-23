@@ -100,6 +100,7 @@ function createDockerStub() {
         }
         return {
           Id: id,
+          Config: { Env: ['MYSQL_ROOT_PASSWORD=secret'] },
           State: {
             Running: this.started,
           },
@@ -618,12 +619,20 @@ test('restoreChangedTables restarts the container when the option is off', async
 
 test('restoreChangedTables restarts the container when the baseline could not be copied', async () => {
   const docker = createDockerStub();
-  const helper = createNodeItDocker(docker, createMysqlStub(), createLogger())({
+  const mysql = createMysqlStub();
+  const { createConnection } = mysql;
+  mysql.createConnection = params => {
+    const connection = createConnection(params);
+    if (params.user !== 'root') return connection;
+    return { ...connection, on() {}, query: (sql, values, callback) => callback(new Error('baseline failed')) };
+  };
+  const helper = createNodeItDocker(docker, mysql, createLogger())({
     dynamicPort: true,
     restoreChangedTables: true,
   });
   const started = await helper.start();
   assert.equal(started.database, 'nursebuddy');
+  assert.ok(mysql.connections.some(({ user }) => user === 'root'));
 
   const params = await helper.restoreChangedTables();
 

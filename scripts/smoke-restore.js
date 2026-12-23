@@ -50,20 +50,34 @@ async function rootParams(params) {
 }
 
 // Runs last: the new restorer replaces the baseline copy of the first one.
-async function assertRefusesDifferentTrigger(params, { setup = [], afterBaseline = [] }) {
+async function withNewBaseline(params, setup, callback) {
   const root = await rootParams(params);
-  const run = statements => withConnection(root, async query => {
-    for (const sql of statements) await query(sql);
+  const run = statements => withConnection({ ...root, charset: 'utf8mb4' }, async query => {
+    let rows;
+    for (const sql of statements) rows = await query(sql);
+    return rows;
   });
   await run(setup);
   const restorer = await createTableRestorer({ mysqlClient: mysql, params: root, dbUsername: params.user, logger: console });
   try {
-    await run([...afterBaseline, "UPDATE User SET firstnames = 'Changed' ORDER BY id LIMIT 1"]);
-    await assert.rejects(() => restorer.restore(), /recreated triggers differ/);
+    await callback({ root, run, restorer });
   } finally {
     restorer.close();
   }
 }
+
+const UPDATE_USER = "UPDATE User SET firstnames = 'Changed' ORDER BY id LIMIT 1";
+const createTrigger = (name, text) => `CREATE TRIGGER ${name} BEFORE UPDATE ON User FOR EACH ROW SET @smoke = '${text}'`;
+
+const REFUSED = {
+  'changed database collation': { changes: ['ALTER DATABASE COLLATE utf8mb4_bin', UPDATE_USER] },
+  'latin1 trigger': {
+    setup: ['SET SESSION character_set_client = latin1', createTrigger('smoke_latin1', 'é')],
+    changes: [UPDATE_USER],
+  },
+  'created trigger': { changes: [createTrigger('smoke_created', 'x')] },
+  'dropped trigger': { setup: [createTrigger('smoke_dropped', 'x')], changes: ['DROP TRIGGER smoke_dropped'] },
+};
 
 const CHANGES = {
   'no writes': [],
@@ -118,14 +132,32 @@ const CHANGES = {
     assert.notEqual(await startedAt(), firstStart, 'a created table should cause a restart');
     assert.deepEqual(await describeDatabase(restarted), baseline, 'restart');
 
-    await assertRefusesDifferentTrigger(restarted, {
-      afterBaseline: ['ALTER DATABASE COLLATE utf8mb4_bin'],
-    });
-    await assertRefusesDifferentTrigger(await nodeItDocker.restart(), {
-      setup: [
-        'SET SESSION character_set_client = latin1',
-        "CREATE TRIGGER smoke_latin1 BEFORE UPDATE ON User FOR EACH ROW SET @smoke = 'é'",
-      ],
+    for (const [name, { setup = [], changes }] of Object.entries(REFUSED)) {
+      await withNewBaseline(await nodeItDocker.restart(), setup, async ({ run, restorer }) => {
+        await run(changes);
+        await assert.rejects(() => restorer.restore(), /triggers differ/, name);
+      });
+    }
+
+    const setup = [
+      createTrigger('smoke_emoji', '😀'),
+      'CREATE TABLE smoke_text (a VARCHAR(9), b VARCHAR(9))',
+      "INSERT INTO smoke_text VALUES ('ab', 'c')",
+    ];
+    await withNewBaseline(await nodeItDocker.restart(), setup, async ({ root, run, restorer }) => {
+      await run(["UPDATE smoke_text SET a = 'a', b = 'bc'", UPDATE_USER]);
+      await restorer.restore();
+      const [{ a, b }] = await run(['SELECT a, b FROM smoke_text']);
+      assert.deepEqual([a, b], ['ab', 'c'], 'text moved between columns');
+      const [trigger] = await run(['SHOW CREATE TRIGGER smoke_emoji']);
+      assert.match(trigger['SQL Original Statement'], /😀/, 'emoji in a trigger');
+
+      await withConnection(root, async query => {
+        await query('START TRANSACTION');
+        await query('SELECT * FROM smoke_text');
+        await run(['DELETE FROM smoke_text']);
+        await assert.rejects(() => restorer.restore(), { code: 'ER_LOCK_WAIT_TIMEOUT' }, 'transaction of another user');
+      });
     });
     console.log('restore smoke passed');
   } finally {

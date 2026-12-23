@@ -95,14 +95,15 @@ takes over a second:
 const nodeItDocker = NodeItDocker({ dynamicPort: true, restoreChangedTables: true });
 await nodeItDocker.start();
 
-// Between tests, with the service's own connection pool closed:
-await nodeItDocker.restoreChangedTables();
+// Between tests, with the service's own connection pool closed. Reopen it with
+// the returned parameters: the port can change if the container is restarted.
+const db = await nodeItDocker.restoreChangedTables();
 ```
 
 - Rows, auto-increment values and triggers match the state right after `start()`.
-- Connections that tests left open are closed, as in a restart.
-- The container is restarted instead when the option is off, a table has been
-  created or dropped, or the restore fails.
+- Connections that tests left open as the test user are closed, as in a restart.
+- The container is restarted instead when the option is off, a table or
+  trigger has been created or dropped, or the restore fails.
 - It does not undo `ALTER TABLE`. Tests that change the schema should use
   `restart()`.
 
